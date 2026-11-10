@@ -379,6 +379,16 @@ class FreeDeliveryBadgeTests(MetaPixelTestBase):
         self.assertContains(self.client.get(reverse("catalog:plp")), self.MARKER)
         self.assertContains(self.client.get(reverse("catalog:pdp", kwargs={"slug": self.product.slug})), self.MARKER)
 
+    def test_shown_on_related_products_on_the_pdp(self):
+        Product.objects.create(
+            name="Test Joggers", slug="test-joggers", sku="SKU-PIXEL-2", category=self.product.category,
+            base_price="400.00", mrp="450.00", purchase_price="200.00", stock_quantity=10,
+        )
+        response = self.client.get(reverse("catalog:pdp", kwargs={"slug": self.product.slug}))
+        self.assertContains(response, "Related Products")
+        #once beside the product's own price, and once on the related product's card
+        self.assertContains(response, self.MARKER, count=2)
+
     def test_shown_on_every_homepage_product_section(self):
         from django.template.loader import render_to_string
 

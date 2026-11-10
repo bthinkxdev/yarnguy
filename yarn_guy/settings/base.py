@@ -303,4 +303,7 @@ RETURNS_ENABLED = env.bool("RETURNS_ENABLED", default=False)
 
 #ship next: the full order-updates URL, merchant id included. No default on purpose, like India Post.
 SHIPNEXT_WEBHOOK_URL = env("SHIPNEXT_WEBHOOK_URL", default="").strip()
+#optional shared secret for Ship Next's callbacks to /shipnext/webhook/: when set, the caller must send it in the
+#X-ShipNext-Token header; when empty the callback is open (it can only move orders already sent to Ship Next)
+SHIPNEXT_CALLBACK_TOKEN = env("SHIPNEXT_CALLBACK_TOKEN", default="")
 
