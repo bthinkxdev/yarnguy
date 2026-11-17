@@ -30,14 +30,28 @@ class ShipNextShipment(TimeStampedModel):
     external_order_id = models.CharField(
         max_length=50,
         blank=True,
+        db_index=True,
         verbose_name="Ship Next order ID",
         help_text="The order_id Ship Next returned when it accepted the order.",
     )
     tracking_number = models.CharField(
         max_length=50,
         blank=True,
+        db_index=True,
         verbose_name="Tracking number",
-        help_text="Entered by hand from the Ship Next panel once the parcel is booked.",
+        help_text="From Ship Next's booking response or callback, or entered by hand from the Ship Next panel.",
+    )
+    shipping_status = models.CharField(
+        max_length=100,
+        blank=True,
+        verbose_name="Ship Next status",
+        help_text="The latest status text Ship Next reported, exactly as sent (e.g. 'pickup/drop-off waiting').",
+    )
+    last_status_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name="Last status at",
+        help_text="When that status happened (Ship Next's time when it sends one, otherwise when we received it).",
     )
     attempts = models.PositiveIntegerField(default=0, verbose_name="Send attempts")
     sent_at = models.DateTimeField(null=True, blank=True, verbose_name="Sent at")

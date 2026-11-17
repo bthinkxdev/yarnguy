@@ -10,8 +10,10 @@ import requests
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from indiapost.services import (
+    INDIA_POST_TO_ORDER_STATUS,
     IndiaPostBookingError,
     box_dimensions,
     is_cod_order,
@@ -36,20 +38,23 @@ FINANCIAL_STATUS_PREPAID = "Paid"
 #pkg_shape values Ship Next accepts: "nrol" is a box, "rol" a cylinder
 PACKAGE_SHAPE_BOX = "nrol"
 
-#status words Ship Next may call back with -> internal order status (matched after normalize_event_name).
-#"fulfilled" means the courier booking exists and the tracking number is ready.
+#status words Ship Next calls back with -> order status, matched after normalize_event_name ("Out for delivery"
+#and "out_for_delivery" are the same). India Post's own event names are accepted as well, since Ship Next books
+#India Post and may forward them. "Fulfilled" means the booking exists and the tracking number is ready.
+#Anything else (e.g. "delivery attempted") is recorded on the shipment but moves no order.
 SHIPNEXT_TO_ORDER_STATUS = {
+    **INDIA_POST_TO_ORDER_STATUS,
     "FULFILLED": OrderStatus.READY_TO_SHIP,
-    "BOOKED": OrderStatus.READY_TO_SHIP,
     "READY_TO_SHIP": OrderStatus.READY_TO_SHIP,
+    "PICKUP_DROP_OFF_WAITING": OrderStatus.READY_TO_SHIP,
     "PICKED_UP": OrderStatus.PICKED_UP,
+    "PICKUP_DONE": OrderStatus.PICKED_UP,
     "IN_TRANSIT": OrderStatus.IN_TRANSIT,
-    "DISPATCHED": OrderStatus.IN_TRANSIT,
     "OUT_FOR_DELIVERY": OrderStatus.OUT_FOR_DELIVERY,
     "DELIVERED": OrderStatus.DELIVERED,
     "CANCELLED": OrderStatus.CANCELLED,
-    "RETURNED": OrderStatus.CANCELLED,
-    "RTO": OrderStatus.CANCELLED,
+    "RETURN_TO_ORIGIN": OrderStatus.CANCELLED,
+    "RTS": OrderStatus.CANCELLED,
 }
 #orders in these states take no further courier updates
 CLOSED_ORDER_STATUSES = (OrderStatus.DELIVERED, OrderStatus.CANCELLED, OrderStatus.REFUNDED)
@@ -257,6 +262,11 @@ def send_order(order: Order) -> ShipNextShipment:
     if tracking:
         shipment.tracking_number = tracking
         update_fields.append("tracking_number")
+    shipping_status = str(body.get("shipping_status") or "").strip()[:100]
+    if shipping_status:
+        shipment.shipping_status = shipping_status
+        shipment.last_status_at = timezone.now()
+        update_fields += ["shipping_status", "last_status_at"]
     shipment.save(update_fields=update_fields)
     if order.delivery_partner != "shipnext":
         order.delivery_partner = "shipnext"
@@ -275,77 +285,143 @@ class CallbackError(Exception):
         self.status_code = status_code
 
 
-def apply_callback(order_ref: str, data: dict[str, Any]) -> dict[str, Any]:
+def _first(data: dict[str, Any], *keys: str) -> str:
+    """The first non-empty value among ``keys``, as stripped text."""
+    for key in keys:
+        value = data.get(key)
+        if value not in (None, ""):
+            return str(value).strip()
+    return ""
+
+
+def _event_time(data: dict[str, Any]):
+    """When the update happened, if Ship Next says so; a time without a zone is India time."""
+    raw = _first(data, "status_time", "event_time", "timestamp", "updated_at")
+    if not raw:
+        return None
+    try:
+        parsed = parse_datetime(raw)
+    except ValueError:
+        parsed = None
+    if parsed is None:
+        raise CallbackError(f"'{raw}' is not a valid time. Use ISO 8601, e.g. 2026-11-10T14:30:00+05:30.", 400)
+    return timezone.make_aware(parsed) if timezone.is_naive(parsed) else parsed
+
+
+def _find_order(order_ref: str, data: dict[str, Any]) -> Order:
+    """
+    The order a callback is about, from the first identifier present: the URL, our order number
+    (``name`` / ``order_number``), the tracking number, or Ship Next's own order id (``order_id``).
+    """
+    number = order_ref or _first(data, "name", "order_number")
+    if number:
+        number = "#" + number.lstrip("#")
+        order = Order.objects.filter(order_number=number).first()
+        if order is None:
+            raise CallbackError(f"Order {number} was not found.", 404)
+        return order
+
+    for label, value, field in (
+        ("tracking number", _first(data, "tracking_number", "tracking_id", "awb"), "tracking_number"),
+        ("Ship Next order id", _first(data, "order_id", "shipnext_order_id"), "external_order_id"),
+    ):
+        if value:
+            shipment = ShipNextShipment.objects.filter(**{field: value}).select_related("order").first()
+            if shipment is None:
+                raise CallbackError(f"No order with {label} {value} was found.", 404)
+            return shipment.order
+    raise CallbackError("Say which order: send name (order number), tracking_number or order_id.", 400)
+
+
+def apply_callback(data: dict[str, Any], order_ref: str = "") -> dict[str, Any]:
     """
     Apply a Ship Next update to one order: its tracking number and/or a new status.
 
-    ``order_ref`` is the order number as sent to Ship Next, with or without the leading ``#``
-    ("3001" and "#3001" are the same order). Only orders locked to Ship Next can be changed, so a
+    One entry point for the whole lifecycle: booked (tracking number ready), picked up, in transit,
+    out for delivery, delivered, returned. The order is found by ``order_ref`` (the URL) or by what
+    the body carries (see ``_find_order``). Only orders locked to Ship Next can be changed, so a
     callback can never move another courier's order. An order never moves backwards, a delivered
-    order is never cancelled by a late return, and repeating an update changes nothing.
+    order is never cancelled by a late return, an update older than the last one is ignored and
+    repeating an update changes nothing. A status we have no order step for (e.g. "delivery
+    attempted") is recorded and answered with success, not an error, so the sender never retries it.
 
     Raises:
-        CallbackError: unknown order (404), not a Ship Next order (409) or nothing usable in the
-            body (400).
+        CallbackError: no order named (400), unknown order (404), not a Ship Next order (409), an
+            unreadable time or nothing to update (400), or the order could not be saved (500).
     """
-    number = "#" + str(order_ref).strip().lstrip("#")
-    order = Order.objects.filter(order_number=number).first()
-    if order is None:
-        raise CallbackError(f"Order {number} was not found.", 404)
-    if order.get_delivery_partner() != "shipnext":
-        raise CallbackError(f"Order {number} is not a Ship Next order.", 409)
-
-    tracking = str(data.get("tracking_number") or data.get("tracking_id") or data.get("awb") or "").strip()[:50]
-    raw_status = str(data.get("status") or "").strip()
-    #a tracking number with no status means the parcel is booked: that is "fulfilled"
-    status_key = normalize_event_name(raw_status) if raw_status else ("FULFILLED" if tracking else "")
-    target = SHIPNEXT_TO_ORDER_STATUS.get(status_key)
-    if raw_status and target is None:
-        allowed = ", ".join(key.lower() for key in SHIPNEXT_TO_ORDER_STATUS)
-        raise CallbackError(f"Unknown status '{raw_status}'. Use one of: {allowed}.", 400)
-    if not tracking and not target:
+    found = _find_order(order_ref, data)
+    tracking = _first(data, "tracking_number", "tracking_id", "awb")[:50]
+    raw_status = _first(data, "status", "shipping_status", "event")
+    when = _event_time(data)
+    if not tracking and not raw_status:
         raise CallbackError("Send a status and/or a tracking_number.", 400)
 
-    shipment, _created = ShipNextShipment.objects.get_or_create(order=order)
-    changed = []
-    if tracking and shipment.tracking_number != tracking:
-        shipment.tracking_number = tracking
-        changed.append("tracking_number")
-    if not shipment.is_sent:
-        #Ship Next is reporting on this order, so it certainly has it
-        shipment.send_status = SendStatus.SENT
-        shipment.sent_at = timezone.now()
-        shipment.error_message = ""
-        changed += ["send_status", "sent_at", "error_message"]
-    if changed:
-        shipment.save(update_fields=changed + ["updated_at"])
+    with transaction.atomic():
+        #lock the row: two callbacks for one order (a retry, a batch) must not interleave
+        order = Order.objects.select_for_update().get(pk=found.pk)
+        if order.get_delivery_partner() != "shipnext":
+            raise CallbackError(f"Order {order.order_number} is not a Ship Next order.", 409)
 
-    note = _move_order(order, target, status_key, tracking) if target else ""
-    order.refresh_from_db(fields=["order_status"])
+        #a tracking number with no status means the parcel is booked: that is "fulfilled"
+        status_key = normalize_event_name(raw_status) if raw_status else "FULFILLED"
+        target = SHIPNEXT_TO_ORDER_STATUS.get(status_key)
+        shipment, _created = ShipNextShipment.objects.select_for_update().get_or_create(order=order)
+        previous = order.order_status
+
+        if when and shipment.last_status_at and when < shipment.last_status_at:
+            return _result(order, shipment, previous, False, f"Ignored: older than the last update ({shipment.shipping_status}).")
+
+        changed = ["updated_at"]
+        if tracking and shipment.tracking_number != tracking:
+            shipment.tracking_number = tracking
+            changed.append("tracking_number")
+        if raw_status:
+            shipment.shipping_status = raw_status[:100]
+            shipment.last_status_at = when or timezone.now()
+            changed += ["shipping_status", "last_status_at"]
+        if not shipment.is_sent:
+            #Ship Next is reporting on this order, so it certainly has it
+            shipment.send_status = SendStatus.SENT
+            shipment.sent_at = timezone.now()
+            shipment.error_message = ""
+            changed += ["send_status", "sent_at", "error_message"]
+        shipment.save(update_fields=changed)
+
+        if target is None:
+            return _result(order, shipment, previous, False, f"Status '{raw_status}' recorded; it does not change the order status.")
+        applied, note = _move_order(order, target, status_key, tracking)
+        return _result(order, shipment, previous, applied, note)
+
+
+def _result(order: Order, shipment: ShipNextShipment, previous: str, applied: bool, note: str) -> dict[str, Any]:
     return {
         "order": order.order_number,
         "order_status": order.order_status,
+        "previous_status": previous,
+        "applied": applied,
         "tracking_number": shipment.tracking_number,
+        "shipping_status": shipment.shipping_status,
         "message": note or f"Order {order.order_number} updated: {order.get_order_status_display()}.",
     }
 
 
-def _move_order(order: Order, target: str, status_key: str, tracking: str) -> str:
+def _move_order(order: Order, target: str, status_key: str, tracking: str) -> tuple[bool, str]:
     """
     Move ``order`` to ``target`` unless that would go backwards or undo a closed order.
 
-    Returns a note explaining why nothing changed, or "" when the order moved (or was already there).
+    Returns ``(moved, note)``; the note says why nothing changed ("" when it moved or was already there).
     """
     is_return = target == OrderStatus.CANCELLED
     if order.order_status == target:
-        return ""
+        return False, ""
+    display = order.get_order_status_display()
     if is_return and order.order_status in CLOSED_ORDER_STATUSES:
         logger.warning("Ship Next: ignoring %s for %s order %s", status_key, order.order_status, order.order_number)
-        return f"Order {order.order_number} is already {order.get_order_status_display()}; status not changed."
+        return False, f"Order {order.order_number} is already {display}; status not changed."
     if not is_return and order.order_status in (OrderStatus.CANCELLED, OrderStatus.REFUNDED):
-        return f"Order {order.order_number} is {order.get_order_status_display()}; status not changed."
+        return False, f"Order {order.order_number} is {display}; status not changed."
     if not is_return and ORDER_STATUS_RANK.get(target, 0) < ORDER_STATUS_RANK.get(order.order_status, 0):
-        return f"Order {order.order_number} is already {order.get_order_status_display()}; status not changed."
+        return False, f"Order {order.order_number} is already {display}; status not changed."
     try:
         transition_order_status(
             order=order,
@@ -357,4 +433,4 @@ def _move_order(order: Order, target: str, status_key: str, tracking: str) -> st
     except Exception:
         logger.exception("Could not move order %s to %s from Ship Next update %s", order.order_number, target, status_key)
         raise CallbackError("The order status could not be changed. Please try again.", 500)
-    return ""
+    return True, ""

@@ -27,7 +27,7 @@ def _day(offset=0):
     return timezone.localdate() + timedelta(days=offset)
 
 
-@override_settings(**INDIA_POST_CFG, EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+@override_settings(**INDIA_POST_CFG, EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend", RETURNS_ENABLED=True)
 class ReturnsTestCase(TestCase):
     seq = 0
 
@@ -727,3 +727,39 @@ class ReturnWindowSettingTests(ReturnsTestCase):
         self.assertFalse(self._form(return_window_days="366").is_valid())
         self.assertFalse(self._form(return_window_days="-1").is_valid())
         self.assertFalse(self._form(return_window_days="abc").is_valid())
+
+
+@override_settings(RETURNS_ENABLED=False)
+class ReturnsSwitchedOffTests(ReturnsTestCase):
+    """The store does not offer returns or replacements: off everywhere, whatever the return window says."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.force_login(self.user)
+
+    def test_a_delivered_order_inside_the_window_is_not_eligible(self):
+        self.assertEqual(SiteSettings.objects.get().return_window_days, 7)
+        eligibility = services.get_eligibility(self.make_order(delivered_days_ago=1))
+        self.assertFalse(eligibility.allowed)
+        self.assertEqual(eligibility.items, [])
+
+    def test_the_order_page_offers_no_return_or_replacement(self):
+        order = self.make_order(delivered_days_ago=1)
+        page = self.client.get(reverse("orders:detail", kwargs={"order_id": order.pk})).content.decode()
+        self.assertNotIn("Return this item", page)
+        self.assertNotIn("Request a return", page)
+        self.assertNotIn("Returns", page)
+        self.assertNotIn("Returns", self.client.get(reverse("orders:list")).content.decode())
+
+    def test_a_request_is_refused_server_side_and_creates_nothing(self):
+        order = self.make_order(delivered_days_ago=1)
+        url = reverse("returns:request", kwargs={"order_id": order.pk})
+        form = self.client.get(url).content.decode()
+        self.assertNotIn("Submit return request", form)
+        self.assertNotIn('value="replacement"', form)
+        data = {
+            f"qty_{self.hoodie_line.pk}": "1", f"reason_{self.hoodie_line.pk}": "damaged",
+            f"qty_{self.pants_line.pk}": "0", f"reason_{self.pants_line.pk}": "", "note": "torn", "resolution": "replacement",
+        }
+        self.client.post(url, data)
+        self.assertFalse(ReturnRequest.objects.exists())

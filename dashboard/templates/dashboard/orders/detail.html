@@ -221,6 +221,9 @@
           <div class="col-md-6 border-start">
             <span class="text-secondary small d-block mb-1">Tracking Number</span>
             <span class="fw-medium">{{ order.shipnext_shipment.tracking_number|default:"Add it from the Ship Next panel once booked" }}</span>
+            {% if order.shipnext_shipment.shipping_status %}
+            <small class="text-muted d-block mt-1">Ship Next status: {{ order.shipnext_shipment.shipping_status }}{% if order.shipnext_shipment.last_status_at %} · {{ order.shipnext_shipment.last_status_at|date:"M d, H:i" }}{% endif %}</small>
+            {% endif %}
           </div>
           {% if order.shipnext_shipment.error_message %}
           <div class="col-12">

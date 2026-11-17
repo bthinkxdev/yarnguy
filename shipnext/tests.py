@@ -477,7 +477,10 @@ class CallbackTests(ShipNextTestCase):
             "success": True,
             "order": order.order_number,
             "order_status": "ready_to_ship",
+            "previous_status": "confirmed",
+            "applied": True,
             "tracking_number": "EM123456789IN",
+            "shipping_status": "fulfilled",
             "message": f"Order {order.order_number} updated: Ready to Ship.",
         })
         order.refresh_from_db()
@@ -551,13 +554,9 @@ class CallbackTests(ShipNextTestCase):
 
     def test_bad_input_is_a_clear_400_and_changes_nothing(self):
         order = self.shipnext_order()
-        for body, text in (
-            ({"status": "teleported"}, "Unknown status 'teleported'"),
-            ({}, "Send a status and/or a tracking_number"),
-        ):
-            response = self.post(order, body)
-            self.assertEqual(response.status_code, 400)
-            self.assertIn(text, response.json()["message"])
+        response = self.post(order, {})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Send a status and/or a tracking_number", response.json()["message"])
         for raw in ("not json", "[1, 2]"):
             self.assertEqual(self.post(order, raw=raw).status_code, 400)
         order.refresh_from_db()
@@ -633,3 +632,262 @@ class CheckoutPostOfficeTests(ShipNextTestCase):
         ).first()
         self.assertIsNotNone(order)
         self.assertEqual(build_payload(order)["shipping_address"]["address2"], "Kakkanad West")
+
+
+class PostOfficeLabelTests(ShipNextTestCase):
+    """The chosen post office is shown as "Post Office : <name>" on orders delivered through one."""
+
+    def setUp(self):
+        super().setUp()
+        self.staff = User.objects.create_user("staff2", "s2@example.com", "pw", is_staff=True, is_superuser=True)
+
+    def order_for(self, partner):
+        order = self.make_order()
+        order.delivery_partner = partner
+        order.save(update_fields=["delivery_partner"])
+        return order
+
+    def test_only_post_office_couriers_label_line_2_as_a_post_office(self):
+        self.assertEqual(self.order_for("shipnext").post_office, "Aluva H.O")
+        self.assertEqual(self.order_for("indiapost").post_office, "Aluva H.O")
+        self.assertEqual(self.order_for("delhivery").post_office, "")
+
+    def test_an_unconfirmed_order_follows_the_active_courier(self):
+        order = self.make_order(status=OrderStatus.PLACED_COD)
+        for carrier, expected in (("shipnext", "Aluva H.O"), ("delhivery", "")):
+            SiteSettings.objects.first() or SiteSettings.objects.create()
+            SiteSettings.objects.update(shipping_carrier=carrier)
+            self.assertEqual(Order.objects.get(pk=order.pk).post_office, expected, carrier)
+
+    def test_there_is_no_label_without_a_line_2(self):
+        order = self.make_order(address={**ADDRESS, "line2": ""})
+        order.delivery_partner = "shipnext"
+        self.assertEqual(order.post_office, "")
+
+    def test_the_label_appears_on_the_invoice_and_the_dashboard_page(self):
+        self.client.force_login(self.staff)
+        shipnext, delhivery = self.order_for("shipnext"), self.order_for("delhivery")
+        invoice = self.client.get(reverse("dashboard:order-invoice", args=[shipnext.pk])).content.decode()
+        self.assertIn("Post Office : Aluva H.O", invoice)
+        plain = self.client.get(reverse("dashboard:order-invoice", args=[delhivery.pk])).content.decode()
+        self.assertNotIn("Post Office :", plain)
+        self.assertIn("Aluva H.O", plain)  # other couriers still show it as a plain address line
+        page = self.client.get(reverse("dashboard:order-detail", args=[shipnext.pk])).content.decode()
+        self.assertIn("Post Office", page)
+
+
+class TrackButtonTests(ShipNextTestCase):
+    """The customer's Track button only exists once the order has a tracking number."""
+
+    def setUp(self):
+        super().setUp()
+        from accounts.services import register_customer_email
+
+        self.profile = register_customer_email(email="tracker@example.com", password="testpass12345", name="Tracker")
+        self.client.force_login(self.profile.user)
+
+    def order_for(self, partner):
+        order = self.make_order()
+        order.customer_profile = self.profile
+        order.delivery_partner = partner
+        order.save(update_fields=["customer_profile", "delivery_partner"])
+        return order
+
+    def pages(self, order):
+        return {
+            "detail": self.client.get(reverse("orders:detail", kwargs={"order_id": order.pk})).content.decode(),
+            "list": self.client.get(reverse("orders:list")).content.decode(),
+            "confirmation": self.client.get(reverse("checkout:confirmation", kwargs={"order_id": order.pk})).content.decode(),
+        }
+
+    def test_no_track_button_before_a_tracking_number_exists(self):
+        for partner in ("shipnext", "delhivery", "indiapost"):
+            for name, html in self.pages(self.order_for(partner)).items():
+                self.assertNotIn('target="_blank" class="btn btn-outline-floward', html, f"{partner} {name}")
+                self.assertNotIn(">Track</a>", html, f"{partner} {name}")
+                self.assertNotIn("Track Order", html, f"{partner} {name}")
+
+    def test_the_track_button_appears_with_a_tracking_number(self):
+        order = self.order_for("shipnext")
+        ShipNextShipment.objects.create(order=order, tracking_number="EY453950670IN")
+        pages = self.pages(order)
+        for name, html in pages.items():
+            self.assertIn("https://ship-next.com/trace-order/EY453950670IN", html, name)
+        self.assertIn("Track Order", pages["detail"])
+        self.assertIn(">Track</a>", pages["list"])
+
+        waybill_order = self.order_for("delhivery")
+        DelhiveryShipment.objects.create(order=waybill_order, waybill_number="DL42", tracking_status="Initiated")
+        self.assertIn("https://www.delhivery.com/track-v2/package/DL42", self.pages(waybill_order)["detail"])
+
+
+class DynamicCallbackTests(ShipNextTestCase):
+    """One endpoint for the whole lifecycle: any identifier, any status wording, single or batch."""
+
+    URL = "/shipnext/webhook/"
+
+    def post(self, body, url=None, **extra):
+        return self.client.post(url or self.URL, json.dumps(body), content_type="application/json", **extra)
+
+    def shipnext_order(self, status=OrderStatus.CONFIRMED, tracking="", external_id=""):
+        order = self.make_order(status=status)
+        order.delivery_partner = "shipnext"
+        order.save(update_fields=["delivery_partner"])
+        if tracking or external_id:
+            ShipNextShipment.objects.create(
+                order=order, tracking_number=tracking, external_order_id=external_id, send_status=SendStatus.SENT
+            )
+        return order
+
+    def order_url(self, order):
+        return self.URL + order.order_number.lstrip("#") + "/"
+
+    def status_of(self, order):
+        order.refresh_from_db()
+        return order.order_status
+
+    def test_the_order_can_be_named_by_number_tracking_number_or_ship_next_id(self):
+        by_number = self.shipnext_order()
+        by_tracking = self.shipnext_order(tracking="EY1IN")
+        by_id = self.shipnext_order(external_id="7234")
+        self.assertEqual(self.post({"name": by_number.order_number, "status": "in_transit"}).status_code, 200)
+        self.assertEqual(self.post({"order_number": by_number.order_number, "status": "delivered"}).status_code, 200)
+        self.assertEqual(self.post({"tracking_number": "EY1IN", "status": "in_transit"}).status_code, 200)
+        self.assertEqual(self.post({"order_id": 7234, "status": "in_transit"}).status_code, 200)
+        self.assertEqual(self.status_of(by_number), OrderStatus.DELIVERED)
+        self.assertEqual(self.status_of(by_tracking), OrderStatus.IN_TRANSIT)
+        self.assertEqual(self.status_of(by_id), OrderStatus.IN_TRANSIT)
+
+    def test_an_update_that_names_no_order_or_an_unknown_one_is_refused(self):
+        self.assertEqual(self.post({"status": "delivered"}).status_code, 400)
+        missing = self.post({"tracking_number": "NOPE", "status": "delivered"})
+        self.assertEqual(missing.status_code, 404)
+        self.assertIn("tracking number NOPE", missing.json()["message"])
+        self.assertEqual(self.post({"name": "#999999", "status": "delivered"}).status_code, 404)
+
+    def test_the_callback_is_served_without_a_trailing_slash_and_never_redirected(self):
+        #Ship Next posts to /shipnext/webhook; a redirect would replay the POST as a GET and lose it
+        order = self.shipnext_order(tracking="EY9IN")
+        response = self.post({"name": order.order_number, "status": "in_transit"}, url="/shipnext/webhook")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.status_of(order), OrderStatus.IN_TRANSIT)
+
+        other = self.shipnext_order()
+        number = other.order_number.lstrip("#")
+        response = self.post({"status": "in_transit"}, url=f"/shipnext/webhook/{number}")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.status_of(other), OrderStatus.IN_TRANSIT)
+
+    def test_the_url_wins_over_the_body(self):
+        order, other = self.shipnext_order(), self.shipnext_order()
+        self.post({"name": other.order_number, "status": "in_transit"}, url=self.order_url(order))
+        self.assertEqual(self.status_of(order), OrderStatus.IN_TRANSIT)
+        self.assertEqual(self.status_of(other), OrderStatus.CONFIRMED)
+
+    def test_one_endpoint_takes_an_order_from_ready_to_ship_to_delivered_in_ship_next_or_india_post_words(self):
+        order = self.shipnext_order()
+        steps = (
+            ("pickup/drop-off waiting", OrderStatus.READY_TO_SHIP),
+            ("Item Booked", OrderStatus.READY_TO_SHIP),
+            ("picked up", OrderStatus.PICKED_UP),
+            ("Item Dispatched", OrderStatus.IN_TRANSIT),
+            ("Item received at Destination", OrderStatus.IN_TRANSIT),
+            ("Taken out for delivery", OrderStatus.OUT_FOR_DELIVERY),
+            ("Item Delivered", OrderStatus.DELIVERED),
+        )
+        for status, expected in steps:
+            body = self.post({"name": order.order_number, "status": status}).json()
+            self.assertTrue(body["success"], status)
+            self.assertEqual(body["order_status"], expected, status)
+        history = list(order.status_history.order_by("changed_at", "pk").values_list("to_status", flat=True))
+        self.assertEqual(history, ["ready_to_ship", "picked_up", "in_transit", "out_for_delivery", "delivered"])
+
+    def test_an_unmapped_status_is_recorded_not_rejected(self):
+        order = self.shipnext_order(status=OrderStatus.OUT_FOR_DELIVERY, tracking="EY2IN")
+        response = self.post({"tracking_number": "EY2IN", "status": "Delivery attempted - customer unavailable"})
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual((body["applied"], body["order_status"]), (False, "out_for_delivery"))
+        self.assertIn("recorded", body["message"])
+        self.assertEqual(ShipNextShipment.objects.get(order=order).shipping_status, "Delivery attempted - customer unavailable")
+        self.assertEqual(self.status_of(order), OrderStatus.OUT_FOR_DELIVERY)
+
+    def test_the_raw_ship_next_status_and_time_are_kept(self):
+        order = self.shipnext_order()
+        self.post({"name": order.order_number, "status": "pickup/drop-off waiting", "tracking_number": "EY3IN"})
+        shipment = ShipNextShipment.objects.get(order=order)
+        self.assertEqual((shipment.shipping_status, shipment.tracking_number), ("pickup/drop-off waiting", "EY3IN"))
+        self.assertIsNotNone(shipment.last_status_at)
+
+    def test_a_status_older_than_the_last_one_is_ignored(self):
+        order = self.shipnext_order()
+        self.post({"name": order.order_number, "status": "out for delivery", "status_time": "2026-11-10T14:30:00+05:30"})
+        stale = self.post({"name": order.order_number, "status": "in transit", "status_time": "2026-11-10T09:00:00+05:30"})
+        self.assertEqual(stale.status_code, 200)
+        self.assertFalse(stale.json()["applied"])
+        self.assertIn("older", stale.json()["message"])
+        self.assertEqual(ShipNextShipment.objects.get(order=order).shipping_status, "out for delivery")
+        later = self.post({"name": order.order_number, "status": "delivered", "status_time": "2026-11-10T18:00:00"})
+        self.assertTrue(later.json()["applied"])  # a time without a zone is India time
+        bad = self.post({"name": order.order_number, "status": "delivered", "status_time": "yesterday"})
+        self.assertEqual(bad.status_code, 400)
+
+    def test_a_batch_reports_each_update_separately(self):
+        first, second = self.shipnext_order(), self.shipnext_order(tracking="EY4IN")
+        other = self.make_order()  # not a Ship Next order
+        body = self.post([
+            {"name": first.order_number, "status": "in_transit"},
+            {"tracking_number": "EY4IN", "status": "delivered"},
+            {"name": other.order_number, "status": "delivered"},
+            {"name": "#999999", "status": "delivered"},
+        ]).json()
+        self.assertEqual((body["processed"], body["applied"], body["failed"]), (4, 2, 2))
+        self.assertEqual([r["success"] for r in body["results"]], [True, True, False, False])
+        self.assertEqual(self.status_of(first), OrderStatus.IN_TRANSIT)
+        self.assertEqual(self.status_of(second), OrderStatus.DELIVERED)
+        self.assertEqual(self.status_of(other), OrderStatus.CONFIRMED)
+
+    def test_batch_limits(self):
+        self.assertEqual(self.post([]).status_code, 400)
+        self.assertEqual(self.post([{"tracking_number": "X", "status": "delivered"}] * 101).status_code, 400)
+        order = self.shipnext_order()
+        self.assertEqual(self.post([{"status": "delivered"}], url=self.order_url(order)).status_code, 400)
+
+    def test_a_crash_inside_an_update_is_a_json_500(self):
+        order = self.shipnext_order()
+        with patch("shipnext.views.apply_callback", side_effect=RuntimeError("boom")):
+            response = self.post({"name": order.order_number, "status": "delivered"})
+        self.assertEqual(response.status_code, 500)
+        self.assertFalse(response.json()["success"])
+
+    def test_a_failed_status_change_rolls_the_whole_update_back(self):
+        order = self.shipnext_order()
+        with patch("shipnext.services.transition_order_status", side_effect=RuntimeError("db down")):
+            response = self.post({"name": order.order_number, "status": "delivered", "tracking_number": "EY5IN"})
+        self.assertEqual(response.status_code, 500)
+        self.assertFalse(ShipNextShipment.objects.filter(order=order).exists())  # no half-applied update
+        self.assertEqual(self.status_of(order), OrderStatus.CONFIRMED)
+
+    def test_the_token_is_optional_and_enforced_once_set(self):
+        order = self.shipnext_order()
+        body = {"name": order.order_number, "status": "in_transit"}
+        with override_settings(SHIPNEXT_CALLBACK_TOKEN="s3cret"):
+            self.assertEqual(self.post(body).status_code, 401)
+            self.assertEqual(self.post(body, HTTP_X_SHIPNEXT_TOKEN="wrong").status_code, 401)
+            self.assertEqual(self.post(body, url=self.URL + "?token=s3cret").status_code, 401)
+            self.assertEqual(self.status_of(order), OrderStatus.CONFIRMED)
+            self.assertEqual(self.post(body, HTTP_X_SHIPNEXT_TOKEN="s3cret").status_code, 200)
+            self.assertEqual(self.post({**body, "status": "delivered"}, HTTP_AUTHORIZATION="Bearer s3cret").status_code, 200)
+        self.assertEqual(self.post({**body, "status": "delivered"}).status_code, 200)  # open when no token is set
+
+    def test_the_booking_response_status_is_stored_and_shown_on_the_order_page(self):
+        order = self.make_order()
+        reply_body = {"success": True, "order_id": 7091, "tracking_number": "EY6IN", "shipping_status": "pickup/drop-off waiting"}
+        with patch("shipnext.services.requests.post", return_value=reply(201, reply_body)):
+            send_order(order)
+        shipment = ShipNextShipment.objects.get(order=order)
+        self.assertEqual(shipment.shipping_status, "pickup/drop-off waiting")
+        staff = User.objects.create_user("staff3", "s3@example.com", "pw", is_staff=True, is_superuser=True)
+        self.client.force_login(staff)
+        page = self.client.get(reverse("dashboard:order-detail", args=[order.pk])).content.decode()
+        self.assertIn("Ship Next status: pickup/drop-off waiting", page)
