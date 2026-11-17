@@ -765,6 +765,19 @@ class DynamicCallbackTests(ShipNextTestCase):
         self.assertIn("tracking number NOPE", missing.json()["message"])
         self.assertEqual(self.post({"name": "#999999", "status": "delivered"}).status_code, 404)
 
+    def test_the_callback_is_served_without_a_trailing_slash_and_never_redirected(self):
+        #Ship Next posts to /shipnext/webhook; a redirect would replay the POST as a GET and lose it
+        order = self.shipnext_order(tracking="EY9IN")
+        response = self.post({"name": order.order_number, "status": "in_transit"}, url="/shipnext/webhook")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.status_of(order), OrderStatus.IN_TRANSIT)
+
+        other = self.shipnext_order()
+        number = other.order_number.lstrip("#")
+        response = self.post({"status": "in_transit"}, url=f"/shipnext/webhook/{number}")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.status_of(other), OrderStatus.IN_TRANSIT)
+
     def test_the_url_wins_over_the_body(self):
         order, other = self.shipnext_order(), self.shipnext_order()
         self.post({"name": other.order_number, "status": "in_transit"}, url=self.order_url(order))
