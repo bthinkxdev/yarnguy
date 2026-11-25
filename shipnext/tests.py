@@ -489,6 +489,18 @@ class CallbackTests(ShipNextTestCase):
         self.assertIn("EM123456789IN", order.tracking_url)
         self.assertTrue(ShipNextShipment.objects.get(order=order).is_sent)
 
+    def test_ship_nexts_own_payload_finds_the_order_by_tracking_no(self):
+        #exactly the four fields Ship Next's sender posts to /shipnext/webhook, with no order in the URL
+        order = self.shipnext_order()
+        ShipNextShipment.objects.create(order=order, tracking_number="EY701963628IN", send_status=SendStatus.SENT)
+        payload = {"tracking_no": "EY701963628IN", "event": "Item Dispatched", "hub": "Kochi NSH",
+                   "timestamp": "2026-11-20T14:30:00+05:30"}
+        response = self.client.post("/shipnext/webhook", json.dumps(payload), content_type="application/json")
+        self.assertEqual(response.status_code, 200, response.content)
+        order.refresh_from_db()
+        self.assertEqual(order.order_status, OrderStatus.IN_TRANSIT)
+        self.assertEqual(ShipNextShipment.objects.get(order=order).shipping_status, "Item Dispatched")
+
     def test_the_hash_in_the_order_number_is_optional(self):
         order = self.shipnext_order()
         url = f"/shipnext/webhook/%23{order.order_number.lstrip('#')}/"  # "#3001" with the # URL-encoded

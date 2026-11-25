@@ -58,6 +58,8 @@ SHIPNEXT_TO_ORDER_STATUS = {
 }
 #orders in these states take no further courier updates
 CLOSED_ORDER_STATUSES = (OrderStatus.DELIVERED, OrderStatus.CANCELLED, OrderStatus.REFUNDED)
+#names a callback may carry the tracking number under; Ship Next's own sender uses "tracking_no"
+TRACKING_KEYS = ("tracking_number", "tracking_no", "tracking_id", "awb")
 
 
 class ShipNextError(Exception):
@@ -322,7 +324,7 @@ def _find_order(order_ref: str, data: dict[str, Any]) -> Order:
         return order
 
     for label, value, field in (
-        ("tracking number", _first(data, "tracking_number", "tracking_id", "awb"), "tracking_number"),
+        ("tracking number", _first(data, *TRACKING_KEYS), "tracking_number"),
         ("Ship Next order id", _first(data, "order_id", "shipnext_order_id"), "external_order_id"),
     ):
         if value:
@@ -350,7 +352,7 @@ def apply_callback(data: dict[str, Any], order_ref: str = "") -> dict[str, Any]:
             unreadable time or nothing to update (400), or the order could not be saved (500).
     """
     found = _find_order(order_ref, data)
-    tracking = _first(data, "tracking_number", "tracking_id", "awb")[:50]
+    tracking = _first(data, *TRACKING_KEYS)[:50]
     raw_status = _first(data, "status", "shipping_status", "event")
     when = _event_time(data)
     if not tracking and not raw_status:
