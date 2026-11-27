@@ -501,6 +501,13 @@ class CallbackTests(ShipNextTestCase):
         self.assertEqual(order.order_status, OrderStatus.IN_TRANSIT)
         self.assertEqual(ShipNextShipment.objects.get(order=order).shipping_status, "Item Dispatched")
 
+    def test_delivered_to_addressee_marks_the_order_delivered(self):
+        order = self.shipnext_order(status=OrderStatus.OUT_FOR_DELIVERY)
+        response = self.post(order, {"event": "Item Delivered(Addressee)"})
+        self.assertEqual(response.status_code, 200, response.content)
+        order.refresh_from_db()
+        self.assertEqual(order.order_status, OrderStatus.DELIVERED)
+
     def test_the_hash_in_the_order_number_is_optional(self):
         order = self.shipnext_order()
         url = f"/shipnext/webhook/%23{order.order_number.lstrip('#')}/"  # "#3001" with the # URL-encoded

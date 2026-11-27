@@ -68,6 +68,9 @@ INDIA_POST_TO_ORDER_STATUS = {
     "OUT_FOR_DELIVERY": OrderStatus.OUT_FOR_DELIVERY,
     "DELIVERED": OrderStatus.DELIVERED,
     "ITEM_DELIVERED": OrderStatus.DELIVERED,
+    #"Item Delivered(Addressee)". Listed in full on purpose: other suffixes, e.g. delivered back to
+    #the sender, must not count as delivered to the customer
+    "ITEM_DELIVERED_ADDRESSEE": OrderStatus.DELIVERED,
     "ITEM_RETURNED": OrderStatus.CANCELLED,
     "RETURNED": OrderStatus.CANCELLED,
     "RTO": OrderStatus.CANCELLED,
