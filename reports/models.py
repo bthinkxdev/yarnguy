@@ -73,3 +73,16 @@ class InventorySnapshot(TimeStampedModel):
         ordering = ["-report_date"]
         verbose_name = "Inventory snapshot"
         verbose_name_plural = "Inventory snapshots"
+
+
+class SiteVisitor(TimeStampedModel):
+    """Unique daily storefront visitors (no per-page tracking)."""
+
+    visit_date = models.DateField(db_index=True)
+    visitor_hash = models.CharField(max_length=64, db_index=True)
+
+    class Meta:
+        unique_together = [("visit_date", "visitor_hash")]
+        ordering = ["-visit_date"]
+        verbose_name = "Site visitor"
+        verbose_name_plural = "Site visitors"
